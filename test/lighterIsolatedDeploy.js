@@ -209,7 +209,7 @@ describe("Lighter isolated deploy (S5c)", function () {
             expect(await pair.isInterestPaused()).to.equal(false);
         });
 
-        it("F4 limits: Safe sets depositLimit/borrowLimit, deposits and borrows above them revert, unpause resets to MaxUint256", async function () {
+        it("F4 limits: Safe sets depositLimit/borrowLimit, deposits and borrows above them revert, unpause restores them", async function () {
             const f = await loadFixture(deployStack);
             const { pd, timelock, usdc, weth, safe, lender, borrower, deployer, calc } = f;
             // Use a 0-deviation DualOracle (MockOracle has >3x low/high spread) so borrowAsset reaches borrowLimit.
@@ -277,18 +277,18 @@ describe("Lighter isolated deploy (S5c)", function () {
             expect(totalAssets).to.be.lte(depositLimit);
             expect(totalBorrows).to.be.lte(borrowLimit);
 
-            // globalPause + Timelock unpause resets limits to MaxUint256, requiring Safe to re-apply
+            // globalPause zeroes live limits; Timelock unpause restores the configured limits automatically
             await pd.connect(safe).globalPause([pair.target]);
+            expect(await pair.depositLimit()).to.equal(0n);
+            expect(await pair.borrowLimit()).to.equal(0n);
             const eta = BigInt(await time.latest()) + BigInt(TWO_DAYS) + 10n;
             await timelock.connect(safe).queueTransaction(pair.target, 0, "unpause()", "0x", eta);
             await time.setNextBlockTimestamp(eta);
             await timelock.connect(safe).executeTransaction(pair.target, 0, "unpause()", "0x", eta);
-            expect(await pair.depositLimit()).to.equal(ethers.MaxUint256);
-            expect(await pair.borrowLimit()).to.equal(ethers.MaxUint256);
-            await pair.connect(safe).setDepositLimit(depositLimit);
-            await pair.connect(safe).setBorrowLimit(borrowLimit);
             expect(await pair.depositLimit()).to.equal(depositLimit);
             expect(await pair.borrowLimit()).to.equal(borrowLimit);
+            expect(await pair.configuredDepositLimit()).to.equal(depositLimit);
+            expect(await pair.configuredBorrowLimit()).to.equal(borrowLimit);
         });
     });
 

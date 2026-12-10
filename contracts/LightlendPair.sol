@@ -378,6 +378,11 @@ contract LightlendPair is IERC20Metadata, LightlendPairCore {
     event SetRateContract(address oldRateContract, address newRateContract);
 
     /// @notice The ```setRateContract``` function sets the rate contract address
+    /// @dev Deliberately does not call `_addInterest()` before replacing `rateContract`:
+    ///      `_addInterest()` calls the current rate contract's `getNewRate` without a try/catch,
+    ///      so if the current rate contract reverts, accruing first would make it impossible to
+    ///      replace it, and `setRateContract` is the only way out. Callers should call
+    ///      `addInterest()` first in the same batch when the old rate contract still works.
     /// @param _newRateContract The new rate contract address
     function setRateContract(address _newRateContract) external {
         _requireTimelock();
@@ -533,6 +538,8 @@ contract LightlendPair is IERC20Metadata, LightlendPairCore {
     ///      Liquidation stays enabled so insolvency can still be processed. Use
     ///      `pauseLiquidate` / `pauseRepay` only for a targeted exploit response.
     ///      Those narrower flags are not toggled here or in `unpause`.
+    ///      Zeroes the live `borrowLimit` and `depositLimit` without modifying
+    ///      `configuredBorrowLimit` or `configuredDepositLimit`, so `unpause()` restores them.
     ///      ISO-07: besides the circuit breaker, owner and timelock, the pair's own deployer
     ///      (`DEPLOYER_ADDRESS`) may call `pause()` so `LightlendPairDeployer.globalPause` works. The
     ///      deployer gets no other access: `unpause` and every setter keep their original checks.
@@ -547,11 +554,15 @@ contract LightlendPair is IERC20Metadata, LightlendPairCore {
         }
     }
 
-    /// @notice Reverses emergency pause. Does not change repay or liquidation flags.
+    /// @notice Reverses emergency pause and restores the configured borrow and deposit limits.
+    /// @dev Restores `borrowLimit` and `depositLimit` to `configuredBorrowLimit` and
+    ///      `configuredDepositLimit` (the last values passed to `setBorrowLimit` /
+    ///      `setDepositLimit`, or `type(uint256).max` if never set) unless the corresponding
+    ///      access control has been revoked. Does not change repay or liquidation flags.
     function unpause() external {
         _requireTimelockOrOwner();
-        if (!isBorrowAccessControlRevoked) _setBorrowLimit(type(uint256).max);
-        if (!isDepositAccessControlRevoked) _setDepositLimit(type(uint256).max);
+        if (!isBorrowAccessControlRevoked) _setBorrowLimit(configuredBorrowLimit);
+        if (!isDepositAccessControlRevoked) _setDepositLimit(configuredDepositLimit);
         if (!isWithdrawAccessControlRevoked) _pauseWithdraw(false);
         if (!isInterestAccessControlRevoked) {
             _addInterest();
@@ -560,18 +571,22 @@ contract LightlendPair is IERC20Metadata, LightlendPairCore {
         }
     }
 
-    /// @notice The ```pauseBorrow``` function sets borrow limit to 0
+    /// @notice The ```pauseBorrow``` function sets the live borrow limit to 0
+    /// @dev Leaves `configuredBorrowLimit` unchanged so `unpause()` restores it.
     function pauseBorrow() external {
         _requireProtocolOrOwner();
         if (isBorrowAccessControlRevoked) revert AccessControlRevoked();
         _setBorrowLimit(0);
     }
 
-    /// @notice The ```setBorrowLimit``` function sets the borrow limit
+    /// @notice The ```setBorrowLimit``` function sets the live and configured borrow limit
+    /// @dev Records `_limit` in `configuredBorrowLimit` so `unpause()` restores it, and updates
+    ///      the live `borrowLimit` immediately (including while paused).
     /// @param _limit The new borrow limit
     function setBorrowLimit(uint256 _limit) external {
         _requireTimelockOrOwner();
         if (isBorrowAccessControlRevoked) revert AccessControlRevoked();
+        configuredBorrowLimit = _limit;
         _setBorrowLimit(_limit);
     }
 
@@ -582,18 +597,22 @@ contract LightlendPair is IERC20Metadata, LightlendPairCore {
         _revokeBorrowAccessControl(_borrowLimit);
     }
 
-    /// @notice The ```pauseDeposit``` function pauses deposit functionality
+    /// @notice The ```pauseDeposit``` function sets the live deposit limit to 0
+    /// @dev Leaves `configuredDepositLimit` unchanged so `unpause()` restores it.
     function pauseDeposit() external {
         _requireProtocolOrOwner();
         if (isDepositAccessControlRevoked) revert AccessControlRevoked();
         _setDepositLimit(0);
     }
 
-    /// @notice The ```setDepositLimit``` function sets the deposit limit
+    /// @notice The ```setDepositLimit``` function sets the live and configured deposit limit
+    /// @dev Records `_limit` in `configuredDepositLimit` so `unpause()` restores it, and updates
+    ///      the live `depositLimit` immediately (including while paused).
     /// @param _limit The new deposit limit
     function setDepositLimit(uint256 _limit) external {
         _requireTimelockOrOwner();
         if (isDepositAccessControlRevoked) revert AccessControlRevoked();
+        configuredDepositLimit = _limit;
         _setDepositLimit(_limit);
     }
 

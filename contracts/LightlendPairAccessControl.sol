@@ -21,9 +21,11 @@ abstract contract LightlendPairAccessControl is
 
     // access control
     uint256 public borrowLimit = type(uint256).max;
+    uint256 public configuredBorrowLimit = type(uint256).max;
     bool public isBorrowAccessControlRevoked;
 
     uint256 public depositLimit = type(uint256).max;
+    uint256 public configuredDepositLimit = type(uint256).max;
     bool public isDepositAccessControlRevoked;
 
     bool public isRepayPaused;
