@@ -3,11 +3,14 @@
 // with a stand-in dual oracle. The harness run (lumina-monorepo harness/deploy) proves the same
 // sequence against the real LighterDualOracle, guard and Safe.
 const { expect } = require("chai");
+const hre = require("hardhat");
 const { ethers, artifacts } = require("hardhat");
 const { loadFixture, time } = require("@nomicfoundation/hardhat-toolbox/network-helpers");
 
 const P = require("../scripts/lighter/isolated-params");
+const S = require("../scripts/deploy-lighter-isolated");
 const setup = require("./utils/setup");
+const { startFaultProxy, remoteProvider, LIVE_RATE_LIMIT } = require("./utils/rpcFaultProxy");
 
 const TWO_DAYS = 172_800;
 const U64_MAX = 2n ** 64n - 1n;
@@ -209,7 +212,7 @@ describe("Lighter isolated deploy (S5c)", function () {
             expect(await pair.isInterestPaused()).to.equal(false);
         });
 
-        it("F4 limits: Safe sets depositLimit/borrowLimit, deposits and borrows above them revert, unpause resets to MaxUint256", async function () {
+        it("F4 limits: Safe sets depositLimit/borrowLimit, deposits and borrows above them revert, unpause restores them", async function () {
             const f = await loadFixture(deployStack);
             const { pd, timelock, usdc, weth, safe, lender, borrower, deployer, calc } = f;
             // Use a 0-deviation DualOracle (MockOracle has >3x low/high spread) so borrowAsset reaches borrowLimit.
@@ -277,18 +280,18 @@ describe("Lighter isolated deploy (S5c)", function () {
             expect(totalAssets).to.be.lte(depositLimit);
             expect(totalBorrows).to.be.lte(borrowLimit);
 
-            // globalPause + Timelock unpause resets limits to MaxUint256, requiring Safe to re-apply
+            // globalPause zeroes live limits; Timelock unpause restores the configured limits automatically
             await pd.connect(safe).globalPause([pair.target]);
+            expect(await pair.depositLimit()).to.equal(0n);
+            expect(await pair.borrowLimit()).to.equal(0n);
             const eta = BigInt(await time.latest()) + BigInt(TWO_DAYS) + 10n;
             await timelock.connect(safe).queueTransaction(pair.target, 0, "unpause()", "0x", eta);
             await time.setNextBlockTimestamp(eta);
             await timelock.connect(safe).executeTransaction(pair.target, 0, "unpause()", "0x", eta);
-            expect(await pair.depositLimit()).to.equal(ethers.MaxUint256);
-            expect(await pair.borrowLimit()).to.equal(ethers.MaxUint256);
-            await pair.connect(safe).setDepositLimit(depositLimit);
-            await pair.connect(safe).setBorrowLimit(borrowLimit);
             expect(await pair.depositLimit()).to.equal(depositLimit);
             expect(await pair.borrowLimit()).to.equal(borrowLimit);
+            expect(await pair.configuredDepositLimit()).to.equal(depositLimit);
+            expect(await pair.configuredBorrowLimit()).to.equal(borrowLimit);
         });
     });
 
@@ -305,5 +308,155 @@ describe("Lighter isolated deploy (S5c)", function () {
             // Throws when estimate + extraGas itself exceeds cap
             expect(() => P.boundedGas(16_000_000n, 17_000_000n, { extraGas: 1_100_000n })).to.throw(/exceeds the per-transaction cap/);
         });
+    });
+
+    // lighter-devnet-live-v1 L6 (spec 4.7): the script's reads through a proxy in front of the local
+    // node that fails chosen requests, with the transport a remote --network gives the script.
+    describe("a failed RPC request is reported as such, never as a contract revert (spec 4.7)", function () {
+        let proxy;
+        let remote;
+
+        before(async function () {
+            proxy = await startFaultProxy(hre);
+            remote = await remoteProvider(hre, proxy.url, { timeout: 1_000 });
+        });
+        afterEach(function () {
+            proxy.clear();
+        });
+        after(async function () {
+            await proxy.close();
+        });
+
+        async function deployReads() {
+            const [deployer] = await ethers.getSigners();
+            const calc = await (await ethers.getContractFactory("VariableInterestRate")).deploy(...P.rateCalculatorArgs());
+            const pd = await (await ethers.getContractFactory("LightlendPairDeployer")).deploy({
+                circuitBreaker: deployer.address,
+                comptroller: deployer.address,
+                timelock: deployer.address,
+                lightlendWhitelist: deployer.address,
+                lightlendPairRegistry: deployer.address,
+            });
+            return { calc, pd };
+        }
+        const viaProxy = (c) => new ethers.Contract(c.target, c.interface, remote);
+        const selector = (c, name) => c.interface.getFunction(name).selector;
+        async function rejection(promise) {
+            try {
+                await promise;
+            } catch (err) {
+                return err;
+            }
+            throw new Error("expected the check to stop, it passed");
+        }
+        /** A node that stops answering: a proxy that is closed again, so connections are refused. */
+        async function deadProvider() {
+            const down = await startFaultProxy(hre);
+            const provider = await remoteProvider(hre, down.url, { timeout: 1_000, name: "faultProxyDown" });
+            await down.close();
+            return provider;
+        }
+
+        it("the rate calculator check passes through the proxy while the node answers", async function () {
+            const { calc } = await loadFixture(deployReads);
+            await S.verifyRateCalculator(viaProxy(calc), calc.target);
+        });
+
+        const failures = [
+            ["HTTP 429 with the live node's -32016 body", { kind: "http429" }, /ProviderError -32005: Too Many Requests/],
+            ['JSON-RPC -32016 "over rate limit"', { kind: "rpcError", ...LIVE_RATE_LIMIT }, /ProviderError -32016: over rate limit/],
+            ["JSON-RPC -32603", { kind: "rpcError", code: -32603, message: "internal error" }, /ProviderError -32603: internal error/],
+            ["a connection closed without an answer", { kind: "drop" }, /UND_ERR_SOCKET/],
+            ["no answer before the client's timeout", { kind: "hang" }, /UND_ERR_HEADERS_TIMEOUT/],
+        ];
+        for (const [what, rule, named] of failures) {
+            it(`getNewRate simulation, ${what}: stops as a failed RPC request, not as a revert`, async function () {
+                const { calc } = await loadFixture(deployReads);
+                const hit = proxy.fail({ method: "eth_call", selector: selector(calc, "getNewRate"), ...rule });
+                const err = await rejection(S.verifyRateCalculator(viaProxy(calc), calc.target));
+                expect(err.message).to.match(/RPC request failed: VariableInterestRate\.getNewRate\(1, 0, \d+\)/);
+                expect(err.message).to.match(named);
+                expect(err.message).to.not.match(/reverted/);
+                expect(hit.hits, "the simulation stopped at the failed request").to.equal(1);
+            });
+        }
+
+        it("getNewRate simulation, connection refused (the node went down after the immutables were read): a failed RPC request", async function () {
+            const { calc } = await loadFixture(deployReads);
+            const live = viaProxy(calc);
+            const dead = new ethers.Contract(calc.target, calc.interface, await deadProvider());
+            const reads = { suffix: () => live.suffix(), getNewRate: (...args) => dead.getNewRate(...args) };
+            for (const getter of Object.keys(P.rateCalculatorImmutables())) reads[getter] = () => live[getter]();
+            const err = await rejection(S.verifyRateCalculator(reads, calc.target));
+            expect(err.message).to.match(/RPC request failed: VariableInterestRate\.getNewRate\(1, 0, \d+\)/);
+            expect(err.message).to.match(/HH108.*ECONNREFUSED/);
+            expect(err.message).to.not.match(/reverted/);
+        });
+
+        it("getNewRate simulation: a real execution revert is still reported as the calculator's revert", async function () {
+            const { calc } = await loadFixture(deployReads);
+            proxy.fail({ method: "eth_call", selector: selector(calc, "getNewRate"), kind: "revert", data: "0x" });
+            const err = await rejection(S.verifyRateCalculator(viaProxy(calc), calc.target));
+            expect(err.message).to.match(/^getNewRate\(1, 0, \d+\) reverted: execution reverted/);
+            expect(err.message).to.not.match(/RPC request failed/);
+        });
+
+        it("defaultSwappers(0): the getter's revert means no default swapper; a failed request is not that answer", async function () {
+            const { pd } = await loadFixture(deployReads);
+            // The node's execution revert of the empty array's getter (forwarded from the local node).
+            expect(await S.defaultSwapperProblem(viaProxy(pd))).to.equal(null);
+
+            proxy.fail({ method: "eth_call", selector: selector(pd, "defaultSwappers"), kind: "rpcError", ...LIVE_RATE_LIMIT });
+            const limited = await rejection(S.defaultSwapperProblem(viaProxy(pd)));
+            expect(limited.message).to.match(/RPC request failed: LightlendPairDeployer\.defaultSwappers\(0\) .*ProviderError -32016: over rate limit/);
+
+            const refused = await rejection(S.defaultSwapperProblem(new ethers.Contract(pd.target, pd.interface, await deadProvider())));
+            expect(refused.message).to.match(/RPC request failed: LightlendPairDeployer\.defaultSwappers\(0\) .*HH108.*ECONNREFUSED/);
+
+            // ethers' own JSON-RPC provider reports any failed eth_call as CALL_EXCEPTION, without revert data.
+            const missingRevertData = Object.assign(new Error("missing revert data"), { code: "CALL_EXCEPTION", data: null, shortMessage: "missing revert data" });
+            const ethersRpc = await rejection(
+                S.defaultSwapperProblem({
+                    defaultSwappers: async () => {
+                        throw missingRevertData;
+                    },
+                }),
+            );
+            expect(ethersRpc.message).to.match(/RPC request failed: LightlendPairDeployer\.defaultSwappers\(0\) .*CALL_EXCEPTION: missing revert data/);
+        });
+
+        // The node's execution error with a chosen revert payload, as an HTTP node returns it.
+        const coder = ethers.AbiCoder.defaultAbiCoder();
+        const panic = (code) => ethers.concat(["0x4e487b71", coder.encode(["uint256"], [code])]);
+        const errorString = (reason) => ethers.concat(["0x08c379a0", coder.encode(["string"], [reason])]);
+
+        const emptyArrayAnswers = [
+            ["empty revert data (the getter's bounds check)", "0x"],
+            ["Panic(0x32) (array index out of bounds)", panic(0x32)],
+        ];
+        for (const [what, data] of emptyArrayAnswers) {
+            it(`defaultSwappers(0) reverting with ${what}: no default swapper`, async function () {
+                const { pd } = await loadFixture(deployReads);
+                const hit = proxy.fail({ method: "eth_call", selector: selector(pd, "defaultSwappers"), kind: "revert", data });
+                expect(await S.defaultSwapperProblem(viaProxy(pd))).to.equal(null);
+                expect(hit.hits).to.equal(1);
+            });
+        }
+
+        const otherPayloads = [
+            ['Error("paused")', errorString("paused"), /Error\(paused\)/],
+            ["Panic(0x01) (an assert)", panic(0x01), /Panic\(1\)/],
+            ["a custom error selector", "0xdeadbeef", /0xdeadbeef/],
+        ];
+        for (const [what, data, decoded] of otherPayloads) {
+            it(`defaultSwappers(0) reverting with ${what}: not the empty array's answer, stops and names the call`, async function () {
+                const { pd } = await loadFixture(deployReads);
+                proxy.fail({ method: "eth_call", selector: selector(pd, "defaultSwappers"), kind: "revert", data });
+                const err = await rejection(S.defaultSwapperProblem(viaProxy(pd)));
+                expect(err.message).to.match(/LightlendPairDeployer\.defaultSwappers\(0\) reverted with 0x[0-9a-f]+/);
+                expect(err.message).to.match(decoded);
+                expect(err.message).to.not.match(/RPC request failed/);
+            });
+        }
     });
 });

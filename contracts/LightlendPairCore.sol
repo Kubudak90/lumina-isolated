@@ -1379,6 +1379,9 @@ abstract contract LightlendPairCore is
         uint256 _amountAssetOutMin,
         address[] calldata _path
     ) external nonReentrant isSolvent(msg.sender) returns (uint256 _amountAssetOut) {
+        // Check if repay is paused and revert if necessary
+        if (isRepayPaused) revert RepayPaused();
+
         // Accrue interest if necessary
         _addInterest();
 

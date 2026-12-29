@@ -42,8 +42,10 @@
 //   LUMINA_ISOLATED_RECOVER_ONLY=1  phase "deploy" only reconciles a pending record (adopting and
 //                           publishing a mined result) and stops before its first new transaction
 //                           (the harness runs it before any seed funding, as S4c's run.mjs does)
-//   LUMINA_ISOLATED_TEST_CRASH=<before-send|after-mined|after-done>:<step>  exit with 97 at that
-//                           point (crash-recovery tests; accepted only on an anvil node)
+//   LUMINA_ISOLATED_TEST_CRASH=<before-send|after-mined|after-save|after-done>:<step>  exit with 97
+//                           at that point (crash-recovery tests; accepted only on an anvil node);
+//                           after-save: right after the manifest write of a CREATE or a pair, before
+//                           its record is cleared
 //
 // Before the first transaction (the Timelock, the pair deployer and the pairs name the Safe and the
 // oracles from construction):
@@ -62,12 +64,22 @@
 // expected address, target and calldata hash) goes into the deploy checkpoint (`isolatedPending`).
 // A CREATE's manifest entry is written only after that contract's own checks pass, then the record
 // is cleared. A rerun that finds a record reconciles it first: the deployer's nonce must be the
-// recorded one (never mined: the record is dropped) or one more, and the transaction at that nonce
-// must be the planned one, successful, from the same commit; then the result is adopted and checked
-// like a fresh one. Anything else (another commit, an unexpected or reverted transaction at that
-// nonce, more transactions after it, a transaction still in the mempool) stops with a recovery
-// report; nothing is deployed twice. A pair created by a run that lost its record is found through
-// the pair deployer and adopted under the same launch checks as a new pair.
+// recorded one (never mined: the record is dropped, but only while no field of its manifest entry
+// is set) or one more, and the transaction at that nonce must be the planned one (the recorded
+// hash, when the record has one), successful, from the same commit; then the result is adopted and
+// checked like a fresh one. Anything else (another commit, an unexpected, replaced or reverted
+// transaction at that nonce, a receipt the node does not return, more transactions after it, a
+// transaction still in the mempool) stops with a recovery report; nothing is deployed twice. A
+// manifest entry already published from the record (a run stopped between the manifest write and
+// clearing the record), in full or in part, is accepted only when its address, code hash and
+// receipt are the record's; then the record is cleared without sending, otherwise the run stops and
+// keeps it. A pair created by a run that lost its record is found through the pair deployer and
+// adopted under the same launch checks as a new pair.
+//
+// RPC failures: a read that fails without an execution revert (connection refused, timeout, HTTP
+// 429, -32016 "over rate limit", -32603) stops the run as a failed RPC request; only a real revert
+// is read as the contract's answer (getNewRate simulation; defaultSwappers(0), where only the empty
+// array's revert, no data or Panic(0x32), means no default swapper).
 //
 // Signing: every transaction is sent from `manifest.deployer` through the network's accounts (an
 // unlocked anvil account on the local harness; S12 needs a signer for the deployer key).
@@ -203,8 +215,8 @@ class ManifestFile {
   }
 }
 
-async function codeOf(address) {
-  return address ? ethers.provider.getCode(address) : "0x";
+async function codeOf(address, provider = ethers.provider) {
+  return address ? provider.getCode(address) : "0x";
 }
 
 async function boundedGas(estimate, extraGas = 0n) {
@@ -292,15 +304,87 @@ async function checkSafe(m, checks, checkpoint) {
   return safe;
 }
 
-/** Refusal reason if the pair deployer has a default swapper (only a contract revert on index 0 means none). */
-async function defaultSwapperProblem(pd) {
+/**
+ * True only for a real execution revert, the one failed read that is an answer of the contract:
+ * ethers' CALL_EXCEPTION with revert data (ethers' own JSON-RPC provider also reports a failed
+ * eth_call request as CALL_EXCEPTION, without data), or the node's JSON-RPC execution error (code 3,
+ * or -32000 "execution reverted"), which is how hardhat-ethers passes on a revert from an HTTP node.
+ * Connection refused, a timeout, HTTP 429, -32016 "over rate limit", -32603 and the like are failed
+ * RPC requests, never a statement about the contract.
+ */
+function isExecutionRevert(err) {
+  if (err?.code === "CALL_EXCEPTION") return typeof err.data === "string" && ethers.isHexString(err.data);
+  return R.isContractRevert(err);
+}
+
+/** "<name> <code>: <first line>" of an error, with the code of its cause (hardhat wraps ECONNREFUSED). */
+function describeError(err) {
+  const code = err?.code !== undefined ? ` ${err.code}` : "";
+  const first = String(err?.shortMessage ?? err?.message ?? err).split("\n")[0];
+  const cause = err?.parent?.code ?? err?.cause?.code;
+  return `${err?.name ?? "Error"}${code}: ${first}${cause ? ` (${cause})` : ""}`;
+}
+
+/** Stops on a read that got no answer of the contract: a failed RPC request is reported as one. */
+function rpcFailed(what, err) {
+  fail(`RPC request failed: ${what} got no answer from the node (${describeError(err)}); no contract revert, nothing is concluded from it. Rerun once the RPC answers`);
+}
+
+/**
+ * P.simulateRates reports every failed getNewRate call as "reverted". A call that failed without an
+ * execution revert stops the run here as a failed RPC request instead, so a rate limit or a dropped
+ * connection is never reported as a calculator that reverts.
+ */
+async function simulateRatesChecked(calc) {
+  let failed = null;
+  const reads = {
+    getNewRate: async (...args) => {
+      try {
+        return await calc.getNewRate(...args);
+      } catch (err) {
+        if (!isExecutionRevert(err)) failed ??= { err, args };
+        throw err;
+      }
+    },
+  };
   try {
-    const first = await pd.defaultSwappers(0);
-    return `LightlendPairDeployer has a default swapper (${first})`;
+    return await P.simulateRates(reads);
   } catch (err) {
-    if (!R.isContractRevert(err)) throw err;
-    return null;
+    if (failed) rpcFailed(`VariableInterestRate.getNewRate(${failed.args.join(", ")})`, failed.err);
+    throw err;
   }
+}
+
+/** Panic(0x32), array index out of bounds: the revert of an empty array's element read. */
+const PANIC_OUT_OF_BOUNDS = ethers.concat([ethers.id("Panic(uint256)").slice(0, 10), ethers.AbiCoder.defaultAbiCoder().encode(["uint256"], [0x32])]);
+
+/** " (Error(reason))" / " (Panic(n))" for the standard revert payloads, "" for anything else. */
+function decodedRevert(data) {
+  try {
+    const e = new ethers.Interface([]).parseError(data);
+    return e ? ` (${e.name}(${[...e.args].map(String).join(", ")}))` : "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Refusal reason if the pair deployer has a default swapper. Only the empty array's answer to the
+ * getter on index 0 means none: an execution revert without revert data (the getter's bounds check;
+ * a node may leave the data out when it is empty) or with Panic(0x32). Any other revert payload is
+ * not that answer and stops the run, as does a failed request.
+ */
+async function defaultSwapperProblem(pd) {
+  let first;
+  try {
+    first = await pd.defaultSwappers(0);
+  } catch (err) {
+    if (!isExecutionRevert(err)) rpcFailed("LightlendPairDeployer.defaultSwappers(0)", err);
+    const data = typeof err.data === "string" ? err.data.toLowerCase() : null;
+    if (data === null || data === "0x" || data === PANIC_OUT_OF_BOUNDS) return null;
+    fail(`LightlendPairDeployer.defaultSwappers(0) reverted with ${data}${decodedRevert(data)}, not the empty array's answer (no revert data, or Panic(0x32)); the default swappers are unknown`);
+  }
+  return `LightlendPairDeployer has a default swapper (${first})`;
 }
 
 /** Every swapper a SetSwapper log since the pair's creation block named must be off (leverage paths stay closed). */
@@ -313,6 +397,198 @@ async function approvedSwappers(pair, fromBlock) {
     if (await pair.swappers(who)) approved.push(`swapper ${who} is approved (SetSwapper in ${l.transactionHash})`);
   }
   return { approved, logs: logs.length };
+}
+
+/** The rate calculator's checks: immutables, suffix, and getNewRate simulated at 0%, the vertex and 100% utilization. */
+async function verifyRateCalculator(calc, address) {
+  for (const [getter, expected] of Object.entries(P.rateCalculatorImmutables())) expectEq(`VariableInterestRate.${getter}()`, await calc[getter](), expected);
+  expectEq("VariableInterestRate.suffix()", await calc.suffix(), P.RATE_CALCULATOR.suffix);
+  const rows = await simulateRatesChecked(calc);
+  const show = rows.filter((r) => r.deltaTime === 1n && r.fullRateIn === P.PAIR.fullUtilizationRate);
+  console.log(
+    `  rate calculator ${address}: getNewRate simulated (${rows.length} calls, 0% / vertex / 100% utilization): ` +
+      show.map((r) => `${Number(r.utilization) / 1000}% -> ${P.ratePerSecToAprPercent(r.ratePerSec).toFixed(2)}% APR`).join(", "),
+  );
+}
+
+function expectEq(label, actual, expected) {
+  const ok = typeof expected === "bigint" ? BigInt(actual) === expected : eq(String(actual), String(expected));
+  if (!ok) fail(`${label} is ${actual}, expected ${expected}`);
+}
+
+/** Stops with the pending record kept: nothing was sent and the record is not cleared. */
+function recoveryFailFor(checkpoint, why, p) {
+  fail(
+    `recovery: ${why}.\n  pending record (${checkpoint.file}, isolatedPending): ${JSON.stringify(p)}\n` +
+      "  Nothing was sent. Resolve by hand (inspect the deployer's transactions from the record's block), then remove isolatedPending.",
+  );
+}
+
+/**
+ * The manifest entry a record's result is published to, once any field its publication writes is
+ * set, also in part: a CREATE's `contracts.<key>` (address, codehash, written by publishCreate); a
+ * pair deploy's `contracts.<pair key>` (address, codehash) with its `markets.isolated` market (pair,
+ * params with the creation transaction), all written by publishPair in one manifest save. `fields`
+ * names the fields that are set. null while none is.
+ */
+function publishedEntry(m, p) {
+  const setFields = (fields) => Object.entries(fields).filter(([, v]) => v !== null && v !== undefined).map(([k]) => k);
+  if (p.kind === "create") {
+    const c = m.contracts[p.key];
+    const fields = setFields({ address: c?.address, codehash: c?.codehash });
+    return fields.length ? { label: `contracts.${p.key}`, fields, address: c.address ?? null, codehash: c.codehash ?? null } : null;
+  }
+  const spec = PAIRS.find((s) => p.step === `call:deploy:${s.name}`);
+  if (!spec) return null;
+  const c = m.contracts[spec.key];
+  const mk = m.markets.isolated.find((x) => x.name === spec.name);
+  const fields = setFields({ address: c?.address, codehash: c?.codehash, pair: mk?.pair, params: mk?.params });
+  if (!fields.length) return null;
+  return {
+    label: `contracts.${spec.key} (markets.isolated ${spec.name})`,
+    fields,
+    address: c?.address ?? null,
+    codehash: c?.codehash ?? null,
+    pair: { market: mk?.pair ?? null, creationTx: mk?.params?.creationTx ?? null },
+  };
+}
+
+/**
+ * Why a published entry is not this record's result (empty when it is): its address is the
+ * record's, its code hash is the hash of the code there, and the receipt is the record's own (the
+ * transaction at the record's nonce, whose hash reconcilePending checked against the record; for a
+ * pair, it is the manifest's creation transaction and logs LogDeploy of that pair from the pair
+ * deployer). A field left unset is missing evidence and counts as a mismatch.
+ */
+async function publishedMismatch(entry, p, tx, receipt, provider) {
+  const problems = [];
+  if (!eq(entry.address, p.expectedAddress)) problems.push(`address ${entry.address}, the record's is ${p.expectedAddress}`);
+  const codehash = ethers.keccak256(await codeOf(p.expectedAddress, provider));
+  if (!eq(entry.codehash, codehash)) problems.push(`code hash ${entry.codehash}, the code at ${p.expectedAddress} hashes to ${codehash}`);
+  if (entry.pair) {
+    if (!eq(entry.pair.market, p.expectedAddress)) problems.push(`market pair address ${entry.pair.market}, the record's is ${p.expectedAddress}`);
+    if (!eq(entry.pair.creationTx, receipt.hash)) problems.push(`creation transaction ${entry.pair.creationTx}, the receipt at nonce ${p.nonce} is ${receipt.hash}`);
+    const logDeploy = new ethers.Interface((await hre.artifacts.readArtifact("LightlendPairDeployer")).abi).getEvent("LogDeploy").topicHash;
+    const created = receipt.logs.some((l) => eq(l.address, p.to) && l.topics[0] === logDeploy && eq(slotAddress(l.topics[1]), p.expectedAddress));
+    if (!created) problems.push(`the receipt ${receipt.hash} has no LogDeploy of ${p.expectedAddress} from the pair deployer ${p.to}`);
+  }
+  return problems;
+}
+
+/**
+ * Reconciles a pending record with the chain before anything is sent. Returns the adopted record
+ * (a mined CREATE or pair deploy, published later after its checks) or null. `deployer` is the
+ * deployer's address; `beforeSend` the clean-checkout and commit check of a run that adopts;
+ * `provider` the chain it reads (the script's provider; tests pass a faulty one).
+ */
+async function reconcilePending({ checkpoint, m, deployer, head, beforeSend, provider = ethers.provider }) {
+  const recoveryFail = (why, p) => recoveryFailFor(checkpoint, why, p);
+  const p = checkpoint.pending;
+  if (!p) return null;
+  if (EXPECT_NOOP) recoveryFail("no-op mode found a pending record", p);
+  console.log(`  recovery: pending record ${p.step} (nonce ${p.nonce}, commit ${p.sourceCommit})`);
+  if (p.sourceCommit !== head) recoveryFail(`it was planned from lumina-isolated ${p.sourceCommit}, HEAD is ${head} (another commit)`, p);
+  if (!eq(p.deployer, deployer) || Number(p.chainId) !== Number(m.chainId)) recoveryFail("it belongs to another deployer or chain", p);
+  const latest = await provider.getTransactionCount(deployer, "latest");
+  const pending = await provider.getTransactionCount(deployer, "pending");
+  if (pending !== latest) recoveryFail(`the deployer has ${pending - latest} transaction(s) in the mempool`, p);
+  if (latest === p.nonce) {
+    // Dropped only while nothing of it is published: an entry written (in full or in part) for a
+    // transaction that never mined is not its result and is resolved by hand.
+    const entry = publishedEntry(m, p);
+    if (entry) recoveryFail(`the manifest already has ${entry.label}, but the record's transaction (nonce ${p.nonce}) was never mined (set: ${entry.fields.join(", ")})`, p);
+    console.log("  recovery: the recorded transaction was never mined (nonce unused); record dropped");
+    checkpoint.clearPending();
+    return null;
+  }
+  if (latest !== p.nonce + 1) recoveryFail(`unexpected transaction(s): the deployer's nonce is ${latest}, the record allows ${p.nonce + 1}`, p);
+  const tx = await R.findTxByNonce(provider, p);
+  if (!tx) recoveryFail(`the deployer's transaction at nonce ${p.nonce} was not found from block ${p.fromBlock}`, p);
+  // A record with a hash adopts only that transaction: another one at its nonce (a replacement with the
+  // same target and calldata included) is not the record's. Records written before the hash (a stop
+  // between the record and the send) are found by the block scan above.
+  if (p.hash && !eq(tx.hash, p.hash)) recoveryFail(`the deployer's transaction at nonce ${p.nonce} is ${tx.hash}, not the record's ${p.hash}`, p);
+  const target = tx.to ?? null;
+  const planned = p.kind === "create" ? target === null : eq(target, p.to);
+  if (!planned || ethers.keccak256(tx.data) !== p.dataHash) recoveryFail(`an unexpected transaction (${tx.hash}) consumed nonce ${p.nonce}`, p);
+  const receipt = await provider.getTransactionReceipt(tx.hash);
+  if (!receipt) recoveryFail(`the receipt of ${tx.hash} (nonce ${p.nonce}) is unavailable: the node returned none, so its outcome is unknown`, p);
+  if (receipt.status !== 1) recoveryFail(`a reverted transaction (${tx.hash}) consumed nonce ${p.nonce}`, p);
+  if (p.kind === "create" && (!eq(receipt.contractAddress, p.expectedAddress) || (await codeOf(p.expectedAddress, provider)) === "0x")) {
+    recoveryFail(`the CREATE at nonce ${p.nonce} did not leave code at ${p.expectedAddress}`, p);
+  }
+  beforeSend(); // adoption publishes: clean checkout, recorded commit
+  // Interrupted between the manifest write and clearing the record: the entry is published already.
+  // It is accepted (record cleared, nothing sent) only as this record's result; otherwise the run
+  // stops with the record kept.
+  const entry = publishedEntry(m, p);
+  if (entry) {
+    const problems = await publishedMismatch(entry, p, tx, receipt, provider);
+    if (problems.length) recoveryFail(`the manifest already has ${entry.label}, which is not the result of this record: ${problems.join("; ")}`, p);
+    console.log(`  recovery: ${p.step} (tx ${tx.hash}) is already in the manifest; record cleared`);
+    checkpoint.clearPending();
+    return null;
+  }
+  console.log(`  recovery: ${p.step} was mined in tx ${tx.hash}; adopting it`);
+  if (p.kind === "call" && !p.expectedAddress) {
+    checkpoint.clearPending(); // a plain call: the idempotent steps below read its effect from the chain
+    return null;
+  }
+  return { ...p, hash: tx.hash, receipt };
+}
+
+/**
+ * After a CREATE passed its own checks: the manifest entry is written, then the record is cleared.
+ * `save` is the run's manifest write (it records the source commit and deployment block).
+ */
+async function publishCreate({ m, save, checkpoint }, key, address) {
+  m.contracts[key].address = address;
+  m.contracts[key].codehash = ethers.keccak256(await codeOf(address));
+  save();
+  crashPoint("after-save", `create:${key}`);
+  checkpoint.clearPending();
+  crashPoint("after-done", `create:${key}`);
+}
+
+/**
+ * After a pair passed its checks: contracts.<key>, its markets.isolated market and the market's
+ * params in one manifest write, then the write-ahead record of the deploy() that created it (if this
+ * run sent or recovered it) is cleared. `f` holds what the pair step read and verified.
+ */
+async function publishPair({ m, save, checkpoint }, spec, mk, f, pendingStep) {
+  const { pairAddress, code, rateInfo, onChain, config, seedDeposit, creation, pairDeployerAddress, pair, calc } = f;
+  m.contracts[spec.key].address = pairAddress;
+  m.contracts[spec.key].codehash = ethers.keccak256(code);
+  mk.pair = pairAddress;
+  // F6: manifest risk parameters (maxLtvBps, cleanLiquidationFeeBps, protocolLiquidationFeeShareBps,
+  // seedAmount, depositLimit, borrowLimit) stay from the committed input, never from chain reads.
+  mk.params = {
+    dualOracle: ethers.getAddress(rateInfo.oracle),
+    maxOracleDeviation1e5: Number(onChain.maxOracleDeviation),
+    dirtyLiquidationFeeBps: P.e5ToBps(onChain.dirtyLiquidationFee, `${spec.name} dirtyLiquidationFee`),
+    rateCalculator: ethers.getAddress(await pair.rateContract()),
+    initialFullUtilizationRatePerSec: config.fullUtilizationRate.toString(),
+    seedHolder: pairDeployerAddress,
+    seedShares: seedDeposit.args.shares.toString(),
+    creationTx: creation.hash,
+    rateCalculatorParams: {
+      suffix: await calc.suffix(),
+      vertexUtilization1e5: Number(await calc.VERTEX_UTILIZATION()),
+      vertexRatePercentOfDelta1e18: (await calc.VERTEX_RATE_PERCENT()).toString(),
+      minTargetUtil1e5: Number(await calc.MIN_TARGET_UTIL()),
+      maxTargetUtil1e5: Number(await calc.MAX_TARGET_UTIL()),
+      zeroUtilRatePerSec: (await calc.ZERO_UTIL_RATE()).toString(),
+      minFullUtilRatePerSec: (await calc.MIN_FULL_UTIL_RATE()).toString(),
+      maxFullUtilRatePerSec: (await calc.MAX_FULL_UTIL_RATE()).toString(),
+      rateHalfLifeSec: Number(await calc.RATE_HALF_LIFE()),
+    },
+  };
+  save();
+  if (pendingStep) {
+    crashPoint("after-save", pendingStep);
+    checkpoint.clearPending();
+    crashPoint("after-done", pendingStep);
+  }
 }
 
 /** Thrown to stop LUMINA_ISOLATED_RECOVER_ONLY before the first new transaction. */
@@ -503,14 +779,8 @@ async function main() {
     return rec.expectedAddress;
   };
 
-  /** After a CREATE passed its own checks: manifest entry, then the record is cleared. */
-  const publish = async (key, address) => {
-    m.contracts[key].address = address;
-    m.contracts[key].codehash = ethers.keccak256(await codeOf(address));
-    save();
-    checkpoint.clearPending();
-    crashPoint("after-done", `create:${key}`);
-  };
+  /** After a CREATE passed its own checks: manifest entry, then the record is cleared (publishCreate). */
+  const publish = (key, address) => publishCreate({ m, save, checkpoint }, key, address);
 
   /** A manifest entry that is set must hold its recorded code. */
   const existing = async (key) => {
@@ -522,64 +792,8 @@ async function main() {
     return e.address;
   };
   const at = (name, address) => ethers.getContractAt(name, address, deployer);
-  const expectEq = (label, actual, expected) => {
-    const ok = typeof expected === "bigint" ? BigInt(actual) === expected : eq(String(actual), String(expected));
-    if (!ok) fail(`${label} is ${actual}, expected ${expected}`);
-  };
-  const recoveryFail = (why, p) =>
-    fail(
-      `recovery: ${why}.\n  pending record (${checkpoint.file}, isolatedPending): ${JSON.stringify(p)}\n` +
-        "  Nothing was sent. Resolve by hand (inspect the deployer's transactions from the record's block), then remove isolatedPending.",
-    );
-
-  /**
-   * Reconciles a pending record with the chain before anything is sent. Returns the adopted record
-   * (a mined CREATE or pair deploy, published later after its checks) or null.
-   */
-  const reconcile = async () => {
-    const p = checkpoint.pending;
-    if (!p) return null;
-    if (EXPECT_NOOP) recoveryFail("no-op mode found a pending record", p);
-    console.log(`  recovery: pending record ${p.step} (nonce ${p.nonce}, commit ${p.sourceCommit})`);
-    if (p.sourceCommit !== head) recoveryFail(`it was planned from lumina-isolated ${p.sourceCommit}, HEAD is ${head} (another commit)`, p);
-    if (!eq(p.deployer, deployer.address) || Number(p.chainId) !== Number(m.chainId)) recoveryFail("it belongs to another deployer or chain", p);
-    const latest = await ethers.provider.getTransactionCount(deployer.address, "latest");
-    const pending = await ethers.provider.getTransactionCount(deployer.address, "pending");
-    if (pending !== latest) recoveryFail(`the deployer has ${pending - latest} transaction(s) in the mempool`, p);
-    if (latest === p.nonce) {
-      console.log("  recovery: the recorded transaction was never mined (nonce unused); record dropped");
-      checkpoint.clearPending();
-      return null;
-    }
-    if (latest !== p.nonce + 1) recoveryFail(`unexpected transaction(s): the deployer's nonce is ${latest}, the record allows ${p.nonce + 1}`, p);
-    const tx = await R.findTxByNonce(ethers.provider, p);
-    if (!tx) recoveryFail(`the deployer's transaction at nonce ${p.nonce} was not found from block ${p.fromBlock}`, p);
-    const target = tx.to ?? null;
-    const planned = p.kind === "create" ? target === null : eq(target, p.to);
-    if (!planned || ethers.keccak256(tx.data) !== p.dataHash) recoveryFail(`an unexpected transaction (${tx.hash}) consumed nonce ${p.nonce}`, p);
-    const receipt = await ethers.provider.getTransactionReceipt(tx.hash);
-    if (!receipt || receipt.status !== 1) recoveryFail(`a reverted transaction (${tx.hash}) consumed nonce ${p.nonce}`, p);
-    if (p.kind === "create" && (!eq(receipt.contractAddress, p.expectedAddress) || (await codeOf(p.expectedAddress)) === "0x")) {
-      recoveryFail(`the CREATE at nonce ${p.nonce} did not leave code at ${p.expectedAddress}`, p);
-    }
-    beforeSend(); // adoption publishes: clean checkout, recorded commit
-    // Interrupted between the manifest write and clearing the record: already published.
-    const published =
-      p.kind === "create"
-        ? eq(m.contracts[p.key]?.address, p.expectedAddress)
-        : Boolean(p.expectedAddress) && m.markets.isolated.some((mk) => eq(mk.pair, p.expectedAddress));
-    if (published) {
-      console.log(`  recovery: ${p.step} (tx ${tx.hash}) is already in the manifest; record cleared`);
-      checkpoint.clearPending();
-      return null;
-    }
-    console.log(`  recovery: ${p.step} was mined in tx ${tx.hash}; adopting it`);
-    if (p.kind === "call" && !p.expectedAddress) {
-      checkpoint.clearPending(); // a plain call: the idempotent steps below read its effect from the chain
-      return null;
-    }
-    return { ...p, hash: tx.hash, receipt };
-  };
+  const recoveryFail = (why, p) => recoveryFailFor(checkpoint, why, p);
+  const reconcile = () => reconcilePending({ checkpoint, m, deployer: deployer.address, head, beforeSend });
 
   if (phase === "deploy" && RECOVER_ONLY && !checkpoint.pending) {
     console.log("deploy-lighter-isolated (deploy, recover only): no pending record; nothing to do");
@@ -655,15 +869,7 @@ async function main() {
     const pd = await at("LightlendPairDeployer", pairDeployerAddress);
 
     const calcAddress = await ensureContract("isolatedRateCalculator", "VariableInterestRate", P.rateCalculatorArgs(), async (a) => {
-      const calc = await at("VariableInterestRate", a);
-      for (const [getter, expected] of Object.entries(P.rateCalculatorImmutables())) expectEq(`VariableInterestRate.${getter}()`, await calc[getter](), expected);
-      expectEq("VariableInterestRate.suffix()", await calc.suffix(), P.RATE_CALCULATOR.suffix);
-      const rows = await P.simulateRates(calc);
-      const show = rows.filter((r) => r.deltaTime === 1n && r.fullRateIn === P.PAIR.fullUtilizationRate);
-      console.log(
-        `  rate calculator ${a}: getNewRate simulated (${rows.length} calls, 0% / vertex / 100% utilization): ` +
-          show.map((r) => `${Number(r.utilization) / 1000}% -> ${P.ratePerSecToAprPercent(r.ratePerSec).toFixed(2)}% APR`).join(", "),
-      );
+      await verifyRateCalculator(await at("VariableInterestRate", a), a);
     });
     const calc = await at("VariableInterestRate", calcAddress);
 
@@ -872,37 +1078,7 @@ async function main() {
       const swappers = await approvedSwappers(pair, creation.blockNumber);
       if (swappers.approved.length) fail(`${spec.name}: ${swappers.approved.join("; ")}`);
 
-      m.contracts[spec.key].address = pairAddress;
-      m.contracts[spec.key].codehash = ethers.keccak256(code);
-      mk.pair = pairAddress;
-      // F6: manifest risk parameters (maxLtvBps, cleanLiquidationFeeBps, protocolLiquidationFeeShareBps,
-      // seedAmount, depositLimit, borrowLimit) stay from the committed input, never from chain reads.
-      mk.params = {
-        dualOracle: ethers.getAddress(rateInfo.oracle),
-        maxOracleDeviation1e5: Number(onChain.maxOracleDeviation),
-        dirtyLiquidationFeeBps: P.e5ToBps(onChain.dirtyLiquidationFee, `${spec.name} dirtyLiquidationFee`),
-        rateCalculator: ethers.getAddress(await pair.rateContract()),
-        initialFullUtilizationRatePerSec: config.fullUtilizationRate.toString(),
-        seedHolder: pairDeployerAddress,
-        seedShares: seedDeposit.args.shares.toString(),
-        creationTx: creation.hash,
-        rateCalculatorParams: {
-          suffix: await calc.suffix(),
-          vertexUtilization1e5: Number(await calc.VERTEX_UTILIZATION()),
-          vertexRatePercentOfDelta1e18: (await calc.VERTEX_RATE_PERCENT()).toString(),
-          minTargetUtil1e5: Number(await calc.MIN_TARGET_UTIL()),
-          maxTargetUtil1e5: Number(await calc.MAX_TARGET_UTIL()),
-          zeroUtilRatePerSec: (await calc.ZERO_UTIL_RATE()).toString(),
-          minFullUtilRatePerSec: (await calc.MIN_FULL_UTIL_RATE()).toString(),
-          maxFullUtilRatePerSec: (await calc.MAX_FULL_UTIL_RATE()).toString(),
-          rateHalfLifeSec: Number(await calc.RATE_HALF_LIFE()),
-        },
-      };
-      save();
-      if (pendingStep) {
-        checkpoint.clearPending();
-        crashPoint("after-done", pendingStep);
-      }
+      await publishPair({ m, save, checkpoint }, spec, mk, { pairAddress, code, rateInfo, onChain, config, seedDeposit, creation, pairDeployerAddress, pair, calc }, pendingStep);
       console.log(`  ${spec.name}: pair ${pairAddress} (${pairName}), oracle ${dualAddress}, seed ${seed} -> ${seedDeposit.args.shares} shares held by the pair deployer`);
     }
     if (recovered) recoveryFail(`the recovered step ${recovered.step} was not reached by this run`, recovered);
@@ -1043,7 +1219,13 @@ async function main() {
   );
 }
 
-main().catch((error) => {
-  console.error(error.message ?? error);
-  process.exitCode = 1;
-});
+// `hardhat run` (and node) start this file as the main module; tests require it for the recovery
+// and RPC-failure checks below without running a deployment.
+if (require.main === module) {
+  main().catch((error) => {
+    console.error(error.message ?? error);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { PAIRS, ManifestFile, reconcilePending, publishCreate, publishPair, verifyRateCalculator, defaultSwapperProblem };
